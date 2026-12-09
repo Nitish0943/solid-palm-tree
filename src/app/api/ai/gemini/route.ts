@@ -8,7 +8,17 @@ const ServerGeminiRequestSchema = z.object({
   maxOutputTokens: z.number().int().min(128).max(4096).default(2048),
 });
 
+const UPSTREAM_TIMEOUT_MS = 20_000;
+
 export async function POST(request: Request) {
+  const secFetchSite = request.headers.get("sec-fetch-site");
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return NextResponse.json(
+      { error: "Cross-site requests to Gemini proxy are forbidden." },
+      { status: 403 }
+    );
+  }
+
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     return NextResponse.json(
@@ -41,6 +51,9 @@ export async function POST(request: Request) {
     );
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -56,6 +69,7 @@ export async function POST(request: Request) {
           },
         }),
         cache: "no-store",
+        signal: controller.signal,
       }
     );
 
@@ -81,9 +95,17 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ text });
   } catch {
+    if (controller.signal.aborted) {
+      return NextResponse.json(
+        { error: "Gemini Developer API request timed out." },
+        { status: 504 }
+      );
+    }
     return NextResponse.json(
       { error: "Failed to reach Gemini Developer API." },
       { status: 502 }
     );
+  } finally {
+    clearTimeout(timer);
   }
 }

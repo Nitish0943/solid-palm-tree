@@ -19,6 +19,11 @@ import {
   saveInvestigationToFirestore,
 } from "@/lib/firebase/investigations";
 import {
+  listUserRepoAudits,
+  saveRepoAuditToFirestore,
+  type StoredRepoAuditSummary,
+} from "@/lib/firebase/repoAudits";
+import {
   InvestigationInputSchema,
   ProofGateResultSchema,
   type InvestigationAnalysisOutcome,
@@ -65,6 +70,7 @@ export function DashboardClient() {
   const [outcome, setOutcome] = useState<InvestigationAnalysisOutcome | null>(null);
 
   const [investigations, setInvestigations] = useState<StoredInvestigation[]>([]);
+  const [repoAudits, setRepoAudits] = useState<StoredRepoAuditSummary[]>([]);
   const [activeInvestigationId, setActiveInvestigationId] = useState<string | null>(null);
   const lastCompletedSignatureRef = useRef<string | null>(null);
 
@@ -93,10 +99,14 @@ export function DashboardClient() {
     }
 
     let cancelled = false;
-    listUserInvestigations(user.uid)
-      .then((items) => {
+    Promise.all([
+      listUserInvestigations(user.uid),
+      listUserRepoAudits(user.uid),
+    ])
+      .then(([items, audits]) => {
         if (!cancelled) {
           setInvestigations(items);
+          setRepoAudits(audits);
         }
       })
       .catch((error) => {
@@ -104,7 +114,7 @@ export function DashboardClient() {
           setAuthError(
             error instanceof Error
               ? error.message
-              : "Failed to load saved investigations from Firestore."
+              : "Failed to load saved workspace records from Firestore."
           );
         }
       });
@@ -130,6 +140,7 @@ export function DashboardClient() {
     try {
       await signOutUser();
       setInvestigations([]);
+      setRepoAudits([]);
       setActiveInvestigationId(null);
     } catch (error) {
       setAuthError(
@@ -278,6 +289,7 @@ export function DashboardClient() {
         onCloseMobile={() => setIsSidebarOpen(false)}
         onNewInvestigation={handleNewInvestigation}
         investigations={investigations}
+        repoAudits={repoAudits}
         activeInvestigationId={activeInvestigationId}
         onSelectInvestigation={(item) => {
           setWorkspaceMode("snippet");
@@ -298,9 +310,39 @@ export function DashboardClient() {
         />
 
         <main className="flex-1 p-4 lg:p-6">
-          {workspaceMode === "repo" ? (
-            <RepoWorkspace />
-          ) : (
+          <div className={workspaceMode === "repo" ? "block" : "hidden"}>
+            <RepoWorkspace
+              onAuditCompleted={(summary) => {
+                if (envStatus.isConfigured && user) {
+                  saveRepoAuditToFirestore({
+                    ...summary,
+                    ownerUid: user.uid,
+                  })
+                    .then((saved) => {
+                      setRepoAudits((prev) => [saved, ...prev]);
+                    })
+                    .catch((err) => {
+                      setAuthError(
+                        err instanceof Error
+                          ? `Repo audit finished, but Firestore save failed: ${err.message}`
+                          : "Repo audit finished, but Firestore save failed."
+                      );
+                    });
+                } else {
+                  setRepoAudits((prev) => [
+                    {
+                      ...summary,
+                      id: `local-repo-${Date.now()}`,
+                      ownerUid: user?.uid ?? "local-dev",
+                      createdAt: new Date().toISOString(),
+                    },
+                    ...prev,
+                  ]);
+                }
+              }}
+            />
+          </div>
+          {workspaceMode === "snippet" ? (
             <div className="mx-auto grid max-w-7xl grid-cols-1 gap-5 xl:grid-cols-12">
               <div className="xl:col-span-6">
                 <NewInvestigationForm
@@ -334,7 +376,7 @@ export function DashboardClient() {
                 />
               </div>
             </div>
-          )}
+          ) : null}
         </main>
       </div>
     </div>

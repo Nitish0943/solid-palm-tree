@@ -165,6 +165,25 @@ describe("Repository Sandbox Verifier, GitHub OAuth & PR Publisher", () => {
       })
     ).rejects.toThrow("Cannot publish patch with verification status 'FAILED'");
 
+    await expect(
+      publishVerifiedRepairToGitHub({
+        token: "gho_test",
+        request: {
+          owner: "acme",
+          repo: "demo",
+          baseBranch: "main",
+          branchName: "proofpatch/fix-1",
+          commitMessage: "fix: no-op placeholder",
+          prTitle: "[ProofPatch] No-op",
+          prBody: "Details of placeholder patch.",
+          filesToCommit: [{ path: "src/parser.ts", content: "export {};" }],
+          verificationStatus: "NEEDS REVIEW",
+          approvedByUser: true,
+          autoPublish: false,
+        },
+      })
+    ).rejects.toThrow("Only VERIFIED patches can be published");
+
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.includes("/git/ref/heads/main")) {
         return new Response(JSON.stringify({ object: { sha: "base-sha-1" } }), {

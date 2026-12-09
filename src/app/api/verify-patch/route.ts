@@ -5,6 +5,7 @@ import {
   DebugResultSchema,
   InvestigationInputSchema,
 } from "@/lib/schemas/investigation";
+import { checkRateLimit, getClientIp } from "@/lib/security/rateLimit";
 
 const VerifyPatchRequestSchema = z.object({
   input: InvestigationInputSchema,
@@ -12,6 +13,15 @@ const VerifyPatchRequestSchema = z.object({
 });
 
 export async function POST(request: Request) {
+  const ip = getClientIp(request);
+  const limitResult = checkRateLimit(`verify-patch:${ip}`, 30, 60_000);
+  if (!limitResult.allowed) {
+    return NextResponse.json(
+      { error: "Rate limit exceeded." },
+      { status: 429 }
+    );
+  }
+
   let body: unknown;
   try {
     body = await request.json();

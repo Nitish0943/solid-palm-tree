@@ -19,6 +19,10 @@ import {
   formatFirebaseAIError,
   isFirebaseAIPermissionError,
 } from "./geminiError";
+import {
+  requestServerGeminiFallback,
+  stripMarkdownJsonFences,
+} from "./geminiFallback";
 import { buildMinimalUnifiedDiff } from "./patchUtils";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -181,12 +185,6 @@ export function buildAnalysisPrompt(
   ]
     .filter(Boolean)
     .join("\n");
-}
-
-function stripMarkdownJsonFences(rawText: string): string {
-  const trimmed = rawText.trim();
-  const fencedMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  return fencedMatch ? fencedMatch[1].trim() : trimmed;
 }
 
 export function parseAiAnalysisResponse(rawText: string): DebugResult {
@@ -666,14 +664,13 @@ export async function analyzeFailure(
     ) {
       try {
         const prompt = buildAnalysisPrompt(input, context, options?.revisionFeedback);
-        const fallbackRes = await fetch("/api/ai/gemini", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ prompt, temperature: 0.1, maxOutputTokens: 2048 }),
+        const fallbackText = await requestServerGeminiFallback({
+          prompt,
+          temperature: 0.1,
+          maxOutputTokens: 2048,
         });
-        if (fallbackRes.ok) {
-          const fallbackJson = (await fallbackRes.json()) as { text: string };
-          const rawDiagnosis = parseAiAnalysisResponse(fallbackJson.text);
+        if (fallbackText) {
+          const rawDiagnosis = parseAiAnalysisResponse(fallbackText);
           const groundedDiagnosis = verifyAndGroundDiagnosis(
             rawDiagnosis,
             input,

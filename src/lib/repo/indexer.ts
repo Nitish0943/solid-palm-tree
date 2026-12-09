@@ -308,7 +308,13 @@ export function buildRepositoryIndexFromFiles(
   const edges: Array<{ from: string; to: string }> = [];
   const degreeMap = new Map<string, number>();
 
-  const sortedPaths = Array.from(fileMap.keys()).sort();
+  const sortedPaths = Array.from(fileMap.keys()).sort((a, b) => {
+    const aSeg = a.split("/")[0] ?? a;
+    const bSeg = b.split("/")[0] ?? b;
+    const aPriority = entryWalkPriority(aSeg, a.includes("/"));
+    const bPriority = entryWalkPriority(bSeg, b.includes("/"));
+    return aPriority !== bPriority ? aPriority - bPriority : a.localeCompare(b);
+  });
 
   for (const relPath of sortedPaths) {
     const content = fileMap.get(relPath) ?? "";
@@ -369,13 +375,40 @@ export function buildRepositoryIndexFromFiles(
   };
 }
 
+const SOURCE_DIR_PRIORITY = new Set([
+  "src",
+  "app",
+  "lib",
+  "pages",
+  "components",
+  "server",
+  "api",
+  "utils",
+  "packages",
+]);
+
+function entryWalkPriority(name: string, isDir: boolean): number {
+  if (name === "package.json") return 0;
+  if (isDir && SOURCE_DIR_PRIORITY.has(name.toLowerCase())) return 1;
+  if (!isDir && /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(name)) return 2;
+  if (isDir && !name.startsWith(".")) return 3;
+  if (!isDir && !name.startsWith(".")) return 4;
+  return 5;
+}
+
 export async function indexWorkspaceDirectory(workspaceRoot: string) {
   const fileMap = new Map<string, string>();
   let excludedCount = 0;
 
   async function walk(currentDir: string, relDir: string): Promise<void> {
     if (fileMap.size >= MAX_INDEXED_FILES) return;
-    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    const rawEntries = await fs.readdir(currentDir, { withFileTypes: true });
+    const entries = [...rawEntries].sort((a, b) => {
+      const pDiff =
+        entryWalkPriority(a.name, a.isDirectory()) -
+        entryWalkPriority(b.name, b.isDirectory());
+      return pDiff !== 0 ? pDiff : a.name.localeCompare(b.name);
+    });
 
     for (const entry of entries) {
       if (fileMap.size >= MAX_INDEXED_FILES) break;

@@ -6,8 +6,13 @@ import { checkRateLimit, getClientIp } from "@/lib/security/rateLimit";
 
 const RepoVerifyRequestSchema = z.object({
   proposal: RepoRepairProposalSchema,
-  fileContents: z.record(z.string(), z.string()),
-  packageDependencies: z.array(z.string()).optional(),
+  fileContents: z
+    .record(z.string().max(300), z.string().max(250_000))
+    .refine(
+      (record) => Object.keys(record).length <= 120,
+      "At most 120 indexed repository files can be verified per request."
+    ),
+  packageDependencies: z.array(z.string().max(120)).max(200).optional(),
 });
 
 export async function POST(request: Request) {

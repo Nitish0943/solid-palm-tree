@@ -1,12 +1,36 @@
 import { Schema } from "firebase/ai";
+import { z } from "zod";
 import type { GenerativeModelLike } from "@/lib/debug/analyzer";
 import { isFirebaseAIPermissionError } from "@/lib/debug/geminiError";
+import {
+  extractJsonFromModelText,
+  requestServerGeminiFallback,
+} from "@/lib/debug/geminiFallback";
 import {
   FeedbackSentimentReportSchema,
   type FeedbackSentimentReport,
   type GitHubFeedbackBundle,
   type GitHubFeedbackItem,
 } from "@/lib/schemas/repository";
+
+const RawSentimentPayloadSchema = z.object({
+  satisfactionTrend: z.enum(["positive", "mixed", "negative"]),
+  topReportedProblems: z.array(z.string()).default([]),
+  recurringComplaints: z.array(z.string()).default([]),
+  featureRequests: z.array(z.string()).default([]),
+  repeatedBugPatterns: z.array(z.string()).default([]),
+  analyzedItems: z
+    .array(
+      z.object({
+        kind: z.enum(["issue", "pull_request", "review_comment"]),
+        number: z.number().int(),
+        title: z.string(),
+        sentiment: z.enum(["positive", "negative", "neutral"]),
+        summary: z.string(),
+      })
+    )
+    .default([]),
+});
 
 const POSITIVE_TERMS = [
   "thanks",
@@ -198,32 +222,26 @@ export async function analyzeFeedbackSentiment(
       );
       rawText = res.response.text();
     } catch (err) {
-      if (typeof window !== "undefined" && isFirebaseAIPermissionError(err)) {
-        const fbRes = await fetch("/api/ai/gemini", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            prompt: `${prompt}\n\nReturn ONLY valid JSON: { "satisfactionTrend": "positive"|"mixed"|"negative", "topReportedProblems": string[], "recurringComplaints": string[], "featureRequests": string[], "repeatedBugPatterns": string[], "analyzedItems": [{ "kind": "issue"|"pull_request"|"review_comment", "number": number, "title": string, "sentiment": "positive"|"negative"|"neutral", "summary": string }] }`,
-            temperature: 0.1,
-            maxOutputTokens: 1500,
-          }),
+      if (isFirebaseAIPermissionError(err)) {
+        const fbText = await requestServerGeminiFallback({
+          prompt: `${prompt}\n\nReturn ONLY valid JSON: { "satisfactionTrend": "positive"|"mixed"|"negative", "topReportedProblems": string[], "recurringComplaints": string[], "featureRequests": string[], "repeatedBugPatterns": string[], "analyzedItems": [{ "kind": "issue"|"pull_request"|"review_comment", "number": number, "title": string, "sentiment": "positive"|"negative"|"neutral", "summary": string }] }`,
+          temperature: 0.1,
+          maxOutputTokens: 1500,
         });
-        if (!fbRes.ok) throw err;
-        const fbJson = (await fbRes.json()) as { text: string };
-        rawText = fbJson.text;
+        if (!fbText) throw err;
+        rawText = fbText;
       } else {
         throw err;
       }
     }
 
-    const parsed = JSON.parse(rawText) as {
-      satisfactionTrend: "positive" | "mixed" | "negative";
-      topReportedProblems: string[];
-      recurringComplaints: string[];
-      featureRequests: string[];
-      repeatedBugPatterns: string[];
-      analyzedItems: FeedbackSentimentReport["analyzedItems"];
-    };
+    const validated = RawSentimentPayloadSchema.safeParse(
+      extractJsonFromModelText(rawText)
+    );
+    if (!validated.success) {
+      return runDeterministicFeedbackSentiment(feedback);
+    }
+    const parsed = validated.data;
 
     const positive = parsed.analyzedItems.filter((i) => i.sentiment === "positive").length;
     const negative = parsed.analyzedItems.filter((i) => i.sentiment === "negative").length;

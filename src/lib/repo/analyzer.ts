@@ -1,11 +1,17 @@
 import { Schema } from "firebase/ai";
+import { z } from "zod";
 import type { GenerativeModelLike, RevisionFeedback } from "@/lib/debug/analyzer";
 import {
   formatFirebaseAIError,
   isFirebaseAIPermissionError,
 } from "@/lib/debug/geminiError";
+import {
+  extractJsonFromModelText,
+  requestServerGeminiFallback,
+} from "@/lib/debug/geminiFallback";
 import { buildMinimalUnifiedDiff } from "@/lib/debug/patchUtils";
 import {
+  FindingCategorySchema,
   RepoFindingSchema,
   RepoRepairProposalSchema,
   type AstChunk,
@@ -14,6 +20,44 @@ import {
   type RepoRepairProposal,
 } from "@/lib/schemas/repository";
 import { packChunksIntoBatches } from "./chunkPacker";
+
+const RawFindingsPayloadSchema = z.object({
+  findings: z
+    .array(
+      z.object({
+        category: FindingCategorySchema,
+        severity: z.enum(["critical", "high", "medium", "low"]),
+        confidence: z.enum(["high", "medium", "low"]),
+        title: z.string().min(1),
+        filePath: z.string().min(1),
+        startLine: z.number().int().positive(),
+        endLine: z.number().int().positive(),
+        quotation: z.string().min(1),
+        explanation: z.string().min(1),
+        remediation: z.string().min(1),
+      })
+    )
+    .default([]),
+});
+
+const RawRepairPayloadSchema = z.object({
+  rootCause: z.string().min(1),
+  patch: z.object({
+    filePath: z.string().min(1),
+    startLine: z.number().int().positive(),
+    endLine: z.number().int().positive(),
+    originalCode: z.string().min(1),
+    proposedReplacement: z.string().min(1),
+    summary: z.string().min(1),
+  }),
+  regressionTest: z.object({
+    testFilePath: z.string().min(1),
+    testCode: z.string().min(1),
+    expectedBehavior: z.string().min(1),
+  }),
+  assumptions: z.array(z.string()).default([]),
+  limitations: z.array(z.string()).default([]),
+});
 
 const STATIC_RULES: Array<{
   idPrefix: string;
@@ -275,43 +319,40 @@ export async function analyzeRepositoryWithGemini(params: {
         { signal: controller.signal }
       );
 
-      const parsed = parseGeminiJsonPayload<{
-        findings?: Array<Omit<RepoFinding, "id">>;
-      }>(res.response.text());
+      const parsedRaw = RawFindingsPayloadSchema.safeParse(
+        extractJsonFromModelText(res.response.text())
+      );
 
-      aiSucceeded = true;
-      for (let j = 0; j < (parsed.findings ?? []).length; j += 1) {
-        const grounded = groundFindingAgainstRepo(
-          parsed.findings![j],
-          params.bundle,
-          j
-        );
-        if (grounded) aiFindings.push(grounded);
+      if (parsedRaw.success) {
+        aiSucceeded = true;
+        for (let j = 0; j < parsedRaw.data.findings.length; j += 1) {
+          const grounded = groundFindingAgainstRepo(
+            parsedRaw.data.findings[j],
+            params.bundle,
+            j
+          );
+          if (grounded) aiFindings.push(grounded);
+        }
       }
     } catch (error) {
       if (isFirebaseAIPermissionError(error)) {
         let recoveredViaFallback = false;
-        if (typeof window !== "undefined") {
+        const fallbackText = await requestServerGeminiFallback({
+          prompt: `${prompt}\n\nReturn ONLY valid JSON: { "findings": [{ "category": "bug|quality|security|performance|duplication|architecture|error-handling|testing|typescript|accessibility", "severity": "critical|high|medium|low", "confidence": "high|medium|low", "title": string, "filePath": string, "startLine": number, "endLine": number, "quotation": string, "explanation": string, "remediation": string }] }`,
+          temperature: 0.1,
+          maxOutputTokens: 2048,
+        });
+        if (fallbackText) {
           try {
-            const fallbackRes = await fetch("/api/ai/gemini", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                prompt: `${prompt}\n\nReturn ONLY valid JSON: { "findings": [{ "category": "bug|quality|security|performance|duplication|architecture|error-handling|testing|typescript|accessibility", "severity": "critical|high|medium|low", "confidence": "high|medium|low", "title": string, "filePath": string, "startLine": number, "endLine": number, "quotation": string, "explanation": string, "remediation": string }] }`,
-                temperature: 0.1,
-                maxOutputTokens: 2048,
-              }),
-            });
-            if (fallbackRes.ok) {
-              const fbJson = (await fallbackRes.json()) as { text: string };
-              const parsed = parseGeminiJsonPayload<{
-                findings?: Array<Omit<RepoFinding, "id">>;
-              }>(fbJson.text);
+            const parsedRaw = RawFindingsPayloadSchema.safeParse(
+              extractJsonFromModelText(fallbackText)
+            );
+            if (parsedRaw.success) {
               aiSucceeded = true;
               recoveredViaFallback = true;
-              for (let j = 0; j < (parsed.findings ?? []).length; j += 1) {
+              for (let j = 0; j < parsedRaw.data.findings.length; j += 1) {
                 const grounded = groundFindingAgainstRepo(
-                  parsed.findings![j],
+                  parsedRaw.data.findings[j],
                   params.bundle,
                   j
                 );
@@ -350,14 +391,6 @@ export async function analyzeRepositoryWithGemini(params: {
   };
 }
 
-function parseGeminiJsonPayload<T>(rawText: string): T {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-  return JSON.parse(cleaned) as T;
-}
 function buildBatchAnalysisPrompt(
   bundle: RepoIndexBundle,
   batch: AstChunk[]
@@ -407,6 +440,51 @@ const REPAIR_RESPONSE_SCHEMA = Schema.object({
   },
 });
 
+function buildFallbackRepairProposal(params: {
+  finding: RepoFinding;
+  targetContent: string;
+  lines: string[];
+  summary: string;
+  limitation: string;
+}): RepoRepairProposal {
+  const { finding, targetContent, lines, summary, limitation } = params;
+  const startLine = Math.min(Math.max(1, finding.startLine), Math.max(1, lines.length));
+  const endLine = Math.min(Math.max(startLine, finding.endLine), Math.max(1, lines.length));
+  const originalCode = lines.slice(startLine - 1, endLine).join("\n") || finding.quotation;
+  const unifiedDiff = buildMinimalUnifiedDiff({
+    filePath: finding.filePath,
+    originalContent: targetContent || originalCode,
+    startLine,
+    endLine,
+    replacement: originalCode,
+  });
+  const isJsTsFile = /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(finding.filePath);
+  const defaultTestPath = isJsTsFile
+    ? finding.filePath.replace(/\.(ts|tsx|js|jsx|mjs|cjs)$/i, ".test.$1")
+    : "tests/proofpatch.test.ts";
+
+  return RepoRepairProposalSchema.parse({
+    findingId: finding.id,
+    rootCause: finding.explanation,
+    patch: {
+      filePath: finding.filePath,
+      startLine,
+      endLine,
+      originalCode,
+      proposedReplacement: originalCode,
+      unifiedDiff,
+      summary,
+    },
+    regressionTest: {
+      testFilePath: defaultTestPath,
+      testCode: `import { describe, it } from "vitest";\n\ndescribe("${finding.filePath}", () => {\n  it.todo("verify remediation for: ${finding.title.replace(/"/g, "'")}");\n});`,
+      expectedBehavior: finding.remediation,
+    },
+    assumptions: ["Target repository files were not executed on the host server."],
+    limitations: [limitation],
+  });
+}
+
 export async function generateRepoRepairProposal(params: {
   bundle: RepoIndexBundle;
   finding: RepoFinding;
@@ -418,43 +496,14 @@ export async function generateRepoRepairProposal(params: {
   const lines = targetContent.replace(/\r\n/g, "\n").split("\n");
 
   if (!model || !targetContent) {
-    const startLine = Math.min(Math.max(1, finding.startLine), Math.max(1, lines.length));
-    const endLine = Math.min(Math.max(startLine, finding.endLine), Math.max(1, lines.length));
-    const originalCode = lines.slice(startLine - 1, endLine).join("\n") || finding.quotation;
-    const unifiedDiff = buildMinimalUnifiedDiff({
-      filePath: finding.filePath,
-      originalContent: targetContent || originalCode,
-      startLine,
-      endLine,
-      replacement: originalCode,
-    });
-    const isJsTsFile = /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(finding.filePath);
-    const defaultTestPath = isJsTsFile
-      ? finding.filePath.replace(/\.(ts|tsx|js|jsx|mjs|cjs)$/i, ".test.$1")
-      : "tests/proofpatch.test.ts";
-
-    return RepoRepairProposalSchema.parse({
-      findingId: finding.id,
-      rootCause: finding.explanation,
-      patch: {
-        filePath: finding.filePath,
-        startLine,
-        endLine,
-        originalCode,
-        proposedReplacement: originalCode,
-        unifiedDiff,
-        summary:
-          "Local preview anchor — connect Gemini (Firebase AI Logic) for autonomous patch synthesis.",
-      },
-      regressionTest: {
-        testFilePath: defaultTestPath,
-        testCode: `import { describe, it } from "vitest";\n\ndescribe("${finding.filePath}", () => {\n  it.todo("verify remediation for: ${finding.title.replace(/"/g, "'")}");\n});`,
-        expectedBehavior: finding.remediation,
-      },
-      assumptions: ["Target repository files were not executed on the host server."],
-      limitations: [
+    return buildFallbackRepairProposal({
+      finding,
+      targetContent,
+      lines,
+      summary:
+        "Local preview anchor — connect Gemini (Firebase AI Logic) for autonomous patch synthesis.",
+      limitation:
         "Firebase AI Logic / Gemini is not active; returning static anchor preview.",
-      ],
     });
   }
 
@@ -524,25 +573,11 @@ export async function generateRepoRepairProposal(params: {
   } catch (error) {
     if (isFirebaseAIPermissionError(error)) {
       aiFallbackWarning = formatFirebaseAIError(error);
-      if (typeof window !== "undefined") {
-        try {
-          const fallbackRes = await fetch("/api/ai/gemini", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              prompt: `${prompt}\n\nReturn ONLY valid JSON matching: { "rootCause": string, "patch": { "filePath": string, "startLine": number, "endLine": number, "originalCode": string, "proposedReplacement": string, "summary": string }, "regressionTest": { "testFilePath": string, "testCode": string, "expectedBehavior": string }, "assumptions": string[], "limitations": string[] }`,
-              temperature: 0.1,
-              maxOutputTokens: 2048,
-            }),
-          });
-          if (fallbackRes.ok) {
-            const json = (await fallbackRes.json()) as { text: string };
-            rawResponseText = json.text;
-          }
-        } catch {
-          // Use deterministic fallback below
-        }
-      }
+      rawResponseText = await requestServerGeminiFallback({
+        prompt: `${prompt}\n\nReturn ONLY valid JSON matching: { "rootCause": string, "patch": { "filePath": string, "startLine": number, "endLine": number, "originalCode": string, "proposedReplacement": string, "summary": string }, "regressionTest": { "testFilePath": string, "testCode": string, "expectedBehavior": string }, "assumptions": string[], "limitations": string[] }`,
+        temperature: 0.1,
+        maxOutputTokens: 2048,
+      });
     } else {
       throw error;
     }
@@ -551,65 +586,43 @@ export async function generateRepoRepairProposal(params: {
   }
 
   if (!rawResponseText) {
-    const startLine = Math.min(Math.max(1, finding.startLine), Math.max(1, lines.length));
-    const endLine = Math.min(Math.max(startLine, finding.endLine), Math.max(1, lines.length));
-    const originalCode = lines.slice(startLine - 1, endLine).join("\n") || finding.quotation;
-    const unifiedDiff = buildMinimalUnifiedDiff({
-      filePath: finding.filePath,
-      originalContent: targetContent || originalCode,
-      startLine,
-      endLine,
-      replacement: originalCode,
-    });
-    const isJsTsFile = /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(finding.filePath);
-    const defaultTestPath = isJsTsFile
-      ? finding.filePath.replace(/\.(ts|tsx|js|jsx|mjs|cjs)$/i, ".test.$1")
-      : "tests/proofpatch.test.ts";
-
-    return RepoRepairProposalSchema.parse({
-      findingId: finding.id,
-      rootCause: finding.explanation,
-      patch: {
-        filePath: finding.filePath,
-        startLine,
-        endLine,
-        originalCode,
-        proposedReplacement: originalCode,
-        unifiedDiff,
-        summary:
-          "Deterministic anchor preview — enable Firebase AI Logic in Firebase Console for Gemini patch synthesis.",
-      },
-      regressionTest: {
-        testFilePath: defaultTestPath,
-        testCode: `import { describe, it } from "vitest";\n\ndescribe("${finding.filePath}", () => {\n  it.todo("verify remediation for: ${finding.title.replace(/"/g, "'")}");\n});`,
-        expectedBehavior: finding.remediation,
-      },
-      assumptions: ["Target repository files were not executed on the host server."],
-      limitations: [
+    return buildFallbackRepairProposal({
+      finding,
+      targetContent,
+      lines,
+      summary:
+        "Deterministic anchor preview — enable Firebase AI Logic or GEMINI_API_KEY for Gemini patch synthesis.",
+      limitation:
         aiFallbackWarning ??
-          "Gemini inference was unavailable; showing deterministic anchor preview.",
-      ],
+        "Gemini inference was unavailable; showing deterministic anchor preview.",
     });
   }
 
-  const parsed = parseGeminiJsonPayload<{
-      rootCause: string;
-      patch: {
-        filePath: string;
-        startLine: number;
-        endLine: number;
-        originalCode: string;
-        proposedReplacement: string;
-        summary: string;
-      };
-      regressionTest: {
-        testFilePath: string;
-        testCode: string;
-        expectedBehavior: string;
-      };
-      assumptions: string[];
-      limitations: string[];
-    }>(rawResponseText);
+  let validatedRepair: z.infer<typeof RawRepairPayloadSchema> | null = null;
+  try {
+    const checked = RawRepairPayloadSchema.safeParse(
+      extractJsonFromModelText(rawResponseText)
+    );
+    if (checked.success) {
+      validatedRepair = checked.data;
+    }
+  } catch {
+    validatedRepair = null;
+  }
+
+  if (!validatedRepair) {
+    return buildFallbackRepairProposal({
+      finding,
+      targetContent,
+      lines,
+      summary:
+        "Gemini returned malformed repair JSON; falling back to deterministic anchor preview.",
+      limitation:
+        "Gemini repair payload failed Zod validation; inspect finding manually or retry.",
+    });
+  }
+
+  const parsed = validatedRepair;
 
     const targetPath = bundle.fileContents[parsed.patch.filePath]
       ? parsed.patch.filePath

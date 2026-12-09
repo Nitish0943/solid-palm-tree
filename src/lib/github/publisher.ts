@@ -20,12 +20,9 @@ export async function publishVerifiedRepairToGitHub(params: {
     );
   }
 
-  if (
-    parsed.verificationStatus === "FAILED" ||
-    parsed.verificationStatus === "NOT EXECUTED"
-  ) {
+  if (parsed.verificationStatus !== "VERIFIED") {
     throw new Error(
-      `Cannot publish patch with verification status '${parsed.verificationStatus}'.`
+      `Cannot publish patch with verification status '${parsed.verificationStatus}'. Only VERIFIED patches can be published as Pull Requests.`
     );
   }
 
